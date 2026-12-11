@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# Four behaviours of vps_check.sh, one test each. Run with run-in-docker.sh.
+# Behaviours of vps_check.sh, one test each. Run with run-in-docker.sh.
 
 setup() {
   load helpers
@@ -90,12 +90,124 @@ AXES_JSON='["cpu_clock","dilution","generation","network_path","storage_role"]'
   [ "$(sysbench_interval_eps "$FIXTURES/sysbench_report_interval.txt" | cv_pct)" = "8.94" ]
   [ "$(sysbench_interval_eps "$FIXTURES/sysbench_report_interval.txt" | sustained_split_ratio)" = "1100.00 900.00 0.82" ]
 
-  # A ratio above 1 (the run got faster) must not be described as "held".
-  [[ "$(sustained_meaning 1.63)" != *held* ]]
-  [[ "$(sustained_meaning 1.00)" == *held* ]]
+  # A ratio above 1 (the run got faster) must not be described as unchanged.
+  [ "$(sustained_branch 1.63)" = "rose" ]
+  [ "$(sustained_branch 1.00)" = "held" ]
 
   # Five repeats 1000 1010 990 1005 995: mean 1000, sum of squares 250,
   # sd = sqrt(250/4) = 7.91 => CV 0.79%; median 1000.
   [ "$(printf '%s\n' 1000 1010 990 1005 995 | cv_pct)" = "0.79" ]
   [ "$(printf '%s\n' 1000 1010 990 1005 995 | median)" = "1000.00" ]
+}
+
+@test "thread scaling is read together with threads_per_core, so 0.78 on SMT siblings is not called a middle value" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+
+  [ "$(scaling_branch 0.78 2)" = "smt_siblings" ]
+  [ "$(scaling_branch 0.52 2)" = "smt_siblings" ]
+  [ "$(scaling_branch 1.00 1)" = "whole_cores" ]
+  [ "$(scaling_branch 0.60 1)" = "below_whole_cores" ]
+  # threads_per_core unknown: only the ratio range is left to go on.
+  [ "$(scaling_branch 0.95 "not exposed")" = "range_whole" ]
+  [ "$(scaling_branch 0.60 "not exposed")" = "range_low" ]
+  [ "$(scaling_branch 0.78 "not exposed")" = "range_between" ]
+  # The real threads_per_core value is part of the sentence.
+  [[ "$(scaling_meaning smt_siblings 2)" == *"threads_per_core=2"* ]]
+}
+
+@test "sustained_ratio near 1.00 says the speed did not change during this run, with the run length" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+
+  [ "$(sustained_branch 1.00)" = "held" ]
+  [ "$(sustained_branch 0.97)" = "held" ]
+  [ "$(sustained_branch 0.53)" = "fell" ]
+  [ "$(sustained_branch 0.90)" = "fell_a_little" ]
+  [ "$(sustained_branch 1.63)" = "rose" ]
+  [ "$(sustained_branch "")" = "no_intervals" ]
+
+  export SUSTAINED_SEC=60
+  local b
+  for b in held fell fell_a_little rose; do
+    [[ "$(sustained_meaning "$b")" == *"60 s run"* ]]
+  done
+  # The held sentence also names its limit: a burst allowance already spent.
+  [[ "$(sustained_meaning held)" == *"--long"* ]]
+}
+
+@test "disk_kind is described as the guest's device name, and storage_role carries the same note" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+
+  [ "$(disk_kind_branch nvme)" = "guest_device_name" ]
+  [ "$(disk_kind_branch scsi-or-sata)" = "guest_device_name" ]
+  [ "$(disk_kind_branch "not resolvable")" = "not_resolvable" ]
+
+  run bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 0
+  dir="$(result_dir "$OUT")"
+  jq -e '
+    ([.axes.generation.notes[], .axes.storage_role.notes[]]
+      | map(select(.metric == "disk_kind")) | length) == 2' "$dir/result.json"
+}
+
+@test "a target whose last hop never answers is skipped with exit 3 and no latency values" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+  [ "$(network_target_branch "???" 100.0)" = "no_answer" ]
+  [ "$(network_target_branch 192.0.2.1 100.0)" = "no_answer" ]
+  [ "$(network_target_branch 192.0.2.1 0.0)" = "no_loss" ]
+  [ "$(network_target_branch 192.0.2.1 5.0)" = "some_loss" ]
+
+  # A stub mtr prints a recorded report (documentation addresses only), so the
+  # result does not depend on the network the test runs on.
+  mkdir -p "$BATS_TEST_TMPDIR/stub"
+  printf '#!/bin/sh\ncat "%s"\n' "$FIXTURES/mtr_no_answer.txt" >"$BATS_TEST_TMPDIR/stub/mtr"
+  chmod +x "$BATS_TEST_TMPDIR/stub/mtr"
+  run env PATH="$BATS_TEST_TMPDIR/stub:$PATH" bash "$VPS_CHECK" \
+    --target 192.0.2.1 --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 3
+
+  dir="$(result_dir "$OUT")"
+  jq -e '
+    .axes.network_path.status == "skipped"
+    and (.axes.network_path.metrics.targets[0].avg_ms == null)
+    and (.axes.network_path.metrics.targets[0].last_ms == null)
+    and (.axes.network_path.reasons | join(" ") | contains("did not answer"))
+    and (.axes.cpu_clock.status == "measured")
+    and .exit_code == 3' "$dir/result.json"
+  if grep -q "avg=0.0ms" "$dir/report.txt"; then return 1; fi
+}
+
+@test "storage_role uses fdatasync as well as the read latency to choose its hint" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+
+  [ "$(storage_role_branch "" 1000)" = "no_read" ]
+  [ "$(storage_role_branch 288.8 1073.2)" = "network_like" ]
+  [ "$(storage_role_branch 436.2 1925.1)" = "network_like" ]
+  [ "$(storage_role_branch 436.2 100)" = "network_like" ]
+  [ "$(storage_role_branch 148 185)" = "local_fast" ]
+  [ "$(storage_role_branch 148 "")" = "local_read_only" ]
+  [ "$(storage_role_branch 150 1200)" = "local_slow_sync" ]
+  [ "$(storage_role_branch 250 500)" = "in_between" ]
+  [ "$(storage_role_branch 250 "")" = "in_between" ]
+}
+
+@test "a run inside a container says so: steal is the host's and vCPUs are the cpuset" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+  [ "$(container_branch 1 0 none)" = "in_container" ]
+  [ "$(container_branch 0 1 none)" = "in_container" ]
+  [ "$(container_branch 0 0 docker)" = "in_container" ]
+  [ "$(container_branch 0 0 none)" = "not_container" ]
+  [ "$(container_branch 0 0 "")" = "not_container" ]
+
+  # The test image is a container, so a real short run must carry the note.
+  run bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 0
+  dir="$(result_dir "$OUT")"
+  jq -e '.axes.dilution.notes | any(.metric == "container" and .branch == "in_container")' "$dir/result.json"
+  grep -q "Running inside a container" "$dir/report.txt"
 }

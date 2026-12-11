@@ -54,10 +54,11 @@ RT_STEAL_HIGH_PCT=5         # steal average at or above this => notable
 RT_CV_STABLE_MAX_PCT=3      # CV% at or below => stable between repeats
 RT_CV_VARIABLE_MIN_PCT=8    # CV% at or above => varied noticeably
 RT_SCALING_FULL_MIN=0.90    # thread scaling at or above => whole cores
-RT_SCALING_HALF_MAX=0.70    # thread scaling at or below => SMT siblings / cap
+RT_SCALING_HALF_MAX=0.70    # thread scaling at or below => low (used only when threads_per_core is unknown)
 RT_READ_NETWORK_MIN_US=400  # 4K QD1 read p50 at or above => network-like
 RT_READ_LOCAL_MAX_US=200    # 4K QD1 read p50 at or below => local-disk-like
 RT_FSYNC_FAST_MAX_US=300    # fdatasync p50 at or below => quick durable write
+RT_FSYNC_SLOW_MIN_US=800    # fdatasync p50 at or above => slow durable write
 
 AXES=(cpu_clock generation dilution network_path storage_role)
 
@@ -168,6 +169,21 @@ mtr_last_hop() {
     END{ if (found) print line }' "$1"
 }
 
+# network_target_branch HOST LOSS_PCT: a last hop that is "???" or lost every
+# probe never answered, so it has no latency to report.
+network_target_branch() {
+  if [[ "${1:-}" == "???" ]] || num_cmp "${2:-0}" '>=' 100; then echo "no_answer"
+  elif num_cmp "${2:-0}" '>' 0; then echo "some_loss"
+  else echo "no_loss"; fi
+}
+network_target_meaning() { # BRANCH TARGET
+  case "$1" in
+    no_answer) echo "$2 did not answer (ICMP may be filtered); latency to it was not measured." ;;
+    some_loss) echo "Probes to the last hop were lost; one run is a snapshot, so repeat before drawing conclusions." ;;
+    *) echo "No probe to the last hop was lost during this run; StDev is the round-trip jitter." ;;
+  esac
+}
+
 # fio_lat_us FILE read|sync -> "p50_us p99_us" from fio JSON (needs jq)
 fio_lat_us() {
   # shellcheck disable=SC2016  # $l, $a, $b and $k are jq variables, not shell
@@ -200,6 +216,37 @@ disk_kind_from_name() {
   esac
 }
 
+# Meaning lines come in two parts: <name>_branch picks a stable key from the
+# inputs, <name>_meaning turns that key into one sentence. Tests hold the key;
+# the sentence can be reworded without breaking them.
+
+# disk_kind_branch KIND: any resolved kind is the guest's device name.
+disk_kind_branch() {
+  if [[ "${1:-}" == "not resolvable" || -z "${1:-}" ]]; then echo "not_resolvable"; else echo "guest_device_name"; fi
+}
+disk_kind_meaning() { # BRANCH
+  case "$1" in
+    guest_device_name)
+      echo "Device type as the guest sees it. Network-attached cloud disks also appear as nvme or scsi devices, so this name does not tell whether the disk is in the same machine or across a network; the latencies do." ;;
+    *)
+      echo "Kind of device behind the test directory; 'not resolvable' means the filesystem is not a plain block device (for example a container overlay)." ;;
+  esac
+}
+
+# container_branch DOCKERENV CONTAINERENV VIRT_C: DOCKERENV and CONTAINERENV are
+# 1 when /.dockerenv and /run/.containerenv exist; VIRT_C is the output of
+# systemd-detect-virt -c ("none" when not in a container).
+container_branch() {
+  if [[ "${1:-0}" == 1 || "${2:-0}" == 1 ]]; then echo "in_container"
+  elif [[ -n "${3:-}" && "$3" != "none" ]]; then echo "in_container"
+  else echo "not_container"; fi
+}
+container_meaning() { # BRANCH
+  if [[ "$1" == "in_container" ]]; then
+    echo "Running inside a container: steal is the whole host's, and the vCPU count is the CPUs the container may use (cpuset), not a CPU quota."
+  fi
+}
+
 # isa_present_absent ARCH FLAGS...: two lines, "present: ..." and "absent: ..."
 isa_present_absent() {
   local arch="$1" want f present="" absent=""
@@ -229,18 +276,22 @@ mhz_meaning() { # IDLE LOAD
     echo "MHz differs between idle and load: the guest sees the clock move with load."
   fi
 }
-sustained_meaning() { # RATIO
-  if ! is_number "${1:-}"; then
-    echo "Not enough report intervals to compare the start with the end of the run."
-  elif num_cmp "$1" '>=' "$RT_SUSTAINED_RISE_MIN"; then
-    echo "Speed rose during the run (a warm-up, or other load on the host easing)."
-  elif num_cmp "$1" '>=' "$RT_SUSTAINED_HELD_MIN"; then
-    echo "Speed was held for the whole run."
-  elif num_cmp "$1" '<=' "$RT_SUSTAINED_DROP_MAX"; then
-    echo "Speed fell during the run (a boost ending, heat or a cap are typical causes)."
-  else
-    echo "Speed fell a little during the run."
-  fi
+sustained_branch() { # RATIO
+  if ! is_number "${1:-}"; then echo "no_intervals"
+  elif num_cmp "$1" '>=' "$RT_SUSTAINED_RISE_MIN"; then echo "rose"
+  elif num_cmp "$1" '>=' "$RT_SUSTAINED_HELD_MIN"; then echo "held"
+  elif num_cmp "$1" '<=' "$RT_SUSTAINED_DROP_MAX"; then echo "fell"
+  else echo "fell_a_little"; fi
+}
+sustained_meaning() { # BRANCH; the run length comes from SUSTAINED_SEC
+  local sec="${SUSTAINED_SEC:-?}"
+  case "$1" in
+    no_intervals) echo "Not enough report intervals to compare the start with the end of the run." ;;
+    rose) echo "Speed rose during this ${sec} s run (a warm-up, or other load on the host easing)." ;;
+    held) echo "Speed did not change during this ${sec} s run. On a shared-core or burstable VM whose burst allowance is already spent, the run starts slow and also gives about 1.00: compare the 1-thread events/s of two runs taken some time apart, or measure longer with --long." ;;
+    fell) echo "Speed fell during this ${sec} s run (a boost ending, heat or a cap are typical causes)." ;;
+    *) echo "Speed fell a little during this ${sec} s run." ;;
+  esac
 }
 steal_meaning() { # AVG MAX
   if ! is_number "${1:-}"; then
@@ -266,35 +317,49 @@ cv_meaning() { # LABEL CV
     echo "$1: repeats varied somewhat."
   fi
 }
-scaling_meaning() { # RATIO
-  if ! is_number "${1:-}"; then
-    echo "Thread scaling could not be computed."
-  elif num_cmp "$1" '>=' "$RT_SCALING_FULL_MIN"; then
-    echo "Each vCPU behaved like a whole core."
-  elif num_cmp "$1" '<=' "$RT_SCALING_HALF_MAX"; then
-    echo "Typical of vCPUs that are SMT siblings, or of a host-side cap."
-  else
-    echo "Between whole cores and SMT siblings."
-  fi
+# scaling_branch RATIO THREADS_PER_CORE: a ratio is only readable next to the
+# thread layout, so threads_per_core decides first and the ratio second.
+scaling_branch() {
+  local r="${1:-}" t="${2:-}"
+  if ! is_number "$r"; then echo "no_ratio"
+  elif [[ "$t" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ "$t" -ge 2 ]]; then echo "smt_siblings"
+    elif num_cmp "$r" '>=' "$RT_SCALING_FULL_MIN"; then echo "whole_cores"
+    else echo "below_whole_cores"; fi
+  elif num_cmp "$r" '>=' "$RT_SCALING_FULL_MIN"; then echo "range_whole"
+  elif num_cmp "$r" '<=' "$RT_SCALING_HALF_MAX"; then echo "range_low"
+  else echo "range_between"; fi
 }
-# storage_role_hint READ_P50_US FSYNC_P50_US: a hint, never a verdict.
-storage_role_hint() {
+scaling_meaning() { # BRANCH THREADS_PER_CORE
+  case "$1" in
+    no_ratio) echo "Thread scaling could not be computed." ;;
+    smt_siblings) echo "vCPUs are SMT siblings (threads_per_core=${2:-?}): two vCPUs share one physical core. How much the second thread adds depends on the CPU and the load; 0.5 to 0.8 is common." ;;
+    whole_cores | range_whole) echo "Each vCPU behaved like a whole core." ;;
+    below_whole_cores) echo "One thread per core but scaling is below whole cores: a host-side cap or other load is the usual cause." ;;
+    range_low) echo "threads_per_core is not exposed. A low value is typical of vCPUs that are SMT siblings (0.5 to 0.8 is common) or of a host-side cap." ;;
+    *) echo "threads_per_core is not exposed, so SMT siblings (0.5 to 0.8 is common) cannot be told from partly shared cores." ;;
+  esac
+}
+# storage_role_branch READ_P50_US FSYNC_P50_US: a hint, never a verdict.
+storage_role_branch() {
   local r="${1:-}" f="${2:-}"
-  if ! is_number "$r"; then
-    echo "No 4K QD1 read latency was measured, so no hint is given."
-  elif num_cmp "$r" '>=' "$RT_READ_NETWORK_MIN_US"; then
-    echo "Read latency is in the range often seen on network-attached disks (replicated storage: each access crosses a network)."
-  elif num_cmp "$r" '<=' "$RT_READ_LOCAL_MAX_US"; then
-    if ! is_number "$f"; then
-      echo "Read latency is in the range of a local disk; durable-write latency was not measured."
-    elif num_cmp "$f" '<=' "$RT_FSYNC_FAST_MAX_US"; then
-      echo "Reads are local-disk fast and durable writes are quick (performance-oriented; protection such as backups and replication is yours to arrange)."
-    else
-      echo "Reads are local-disk fast but durable writes are slow (the drive writes each sync through to flash)."
-    fi
-  else
-    echo "In between; compare with another machine measured the same way."
-  fi
+  if ! is_number "$r"; then echo "no_read"
+  elif num_cmp "$r" '>=' "$RT_READ_NETWORK_MIN_US"; then echo "network_like"
+  elif num_cmp "$r" '>' "$RT_READ_LOCAL_MAX_US"; then
+    if is_number "$f" && num_cmp "$f" '>=' "$RT_FSYNC_SLOW_MIN_US"; then echo "network_like"; else echo "in_between"; fi
+  elif ! is_number "$f"; then echo "local_read_only"
+  elif num_cmp "$f" '<=' "$RT_FSYNC_FAST_MAX_US"; then echo "local_fast"
+  else echo "local_slow_sync"; fi
+}
+storage_role_meaning() { # BRANCH
+  case "$1" in
+    no_read) echo "No 4K QD1 read latency was measured, so no hint is given." ;;
+    network_like) echo "Latency is in the range often seen on network-attached disks (replicated storage: each access crosses a network, and a durable write is copied to other machines before it returns)." ;;
+    local_fast) echo "Reads are local-disk fast and durable writes are quick (performance-oriented; protection such as backups and replication is yours to arrange)." ;;
+    local_read_only) echo "Read latency is in the range of a local disk; durable-write latency was not measured." ;;
+    local_slow_sync) echo "Reads are local-disk fast but durable writes are slow (common on a drive without a power-protected write cache, or where writes are replicated)." ;;
+    *) echo "In between; compare with another machine measured the same way." ;;
+  esac
 }
 
 # JSON helpers (no jq needed to write result.json)
@@ -387,6 +452,7 @@ init_state() {
   DIR_WHY=""
   DISK_KIND=""
   DISK_WC=""
+  CONTAINER_NOTE=""
 }
 
 ax_reason() { # AXIS TEXT
@@ -407,8 +473,10 @@ ax_metric() { # AXIS KEY VALUE [UNIT]
   j=$(json_scalar "$3")
   ax_metric_json "$1" "$2" "$j" "$3${4:+ $4}"
 }
-ax_note() { # AXIS METRIC MEANING
-  if [[ -z "${AX_NOTES[$1]}" ]]; then AX_NOTES[$1]="$2"$'\t'"$3"; else AX_NOTES[$1]+=$'\n'"$2"$'\t'"$3"; fi
+ax_note() { # AXIS METRIC MEANING [BRANCH]
+  local rec="$2"$'\t'"$3"
+  if [[ -n "${4:-}" ]]; then rec+=$'\t'"$4"; fi
+  if [[ -z "${AX_NOTES[$1]}" ]]; then AX_NOTES[$1]="$rec"; else AX_NOTES[$1]+=$'\n'"$rec"; fi
 }
 ax_measured() { AX_MEASURED[$1]=1; }
 
@@ -717,6 +785,15 @@ observe_machine() {
   VIRT=""
   if have systemd-detect-virt; then VIRT=$(systemd-detect-virt 2>/dev/null || true); fi
   [[ -n "$VIRT" ]] || VIRT="unknown"
+  local de=0 ce=0 virt_c="" cbranch
+  if [[ -e /.dockerenv ]]; then de=1; fi
+  if [[ -e /run/.containerenv ]]; then ce=1; fi
+  if have systemd-detect-virt; then virt_c=$(systemd-detect-virt -c 2>/dev/null || true); fi
+  cbranch=$(container_branch "$de" "$ce" "$virt_c")
+  if [[ "$cbranch" == "in_container" ]]; then
+    CONTAINER_NOTE=$(container_meaning "$cbranch")
+    ax_note dilution container "$CONTAINER_NOTE" "$cbranch"
+  fi
 
   local model vendor flags_line hyp
   model=$(awk -F: '/^model name/ {sub(/^ +/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)
@@ -1008,7 +1085,7 @@ measure_fsync() {
 }
 
 measure_network() {
-  local t i=0 raw rc line host loss snt last avg best wrst sd hops
+  local t i=0 raw rc line host loss snt last avg best wrst sd hops nb answered=0
   if [[ ${#TARGETS[@]} -eq 0 ]]; then
     AX_STATUS[network_path]="not_requested"
     ax_note network_path targets "No --target given: pass the server you will connect to (--target HOST) to measure the path to it."
@@ -1033,16 +1110,22 @@ measure_network() {
       continue
     fi
     read -r host loss snt last avg best wrst sd hops <<<"$line"
-    NET_JSON+=("{\"target\":$(json_str "$t"),\"last_hop\":$(json_str "$host"),\"loss_pct\":${loss},\"sent\":${snt},\"last_ms\":${last},\"avg_ms\":${avg},\"best_ms\":${best},\"worst_ms\":${wrst},\"stdev_ms\":${sd},\"hops\":${hops}}")
-    NET_DISP+=("${t}: hops=${hops} loss=${loss}% avg=${avg}ms best=${best}ms worst=${wrst}ms stdev=${sd}ms (${snt} probes)")
-    if num_cmp "$loss" '>' 0; then
-      ax_note network_path "$t" "Probes to the last hop were lost; one run is a snapshot, so repeat before drawing conclusions."
+    nb=$(network_target_branch "$host" "$loss")
+    if [[ "$nb" == "no_answer" ]]; then
+      # Nothing came back, so the 0.0 values mtr prints are not latencies.
+      NET_JSON+=("{\"target\":$(json_str "$t"),\"last_hop\":$(json_str "$host"),\"loss_pct\":${loss},\"sent\":${snt},\"last_ms\":null,\"avg_ms\":null,\"best_ms\":null,\"worst_ms\":null,\"stdev_ms\":null,\"hops\":${hops}}")
+      NET_DISP+=("${t}: hops=${hops} loss=${loss}% no answer, latency not measured (${snt} probes)")
+      ax_reason network_path "$(network_target_meaning "$nb" "$t")"
     else
-      ax_note network_path "$t" "No probe to the last hop was lost during this run; StDev is the round-trip jitter."
+      answered=$((answered + 1))
+      NET_JSON+=("{\"target\":$(json_str "$t"),\"last_hop\":$(json_str "$host"),\"loss_pct\":${loss},\"sent\":${snt},\"last_ms\":${last},\"avg_ms\":${avg},\"best_ms\":${best},\"worst_ms\":${wrst},\"stdev_ms\":${sd},\"hops\":${hops}}")
+      NET_DISP+=("${t}: hops=${hops} loss=${loss}% avg=${avg}ms best=${best}ms worst=${wrst}ms stdev=${sd}ms (${snt} probes)")
     fi
+    # no_answer is already the reason above; the other branches add a note.
+    if [[ "$nb" != "no_answer" ]]; then ax_note network_path "$t" "$(network_target_meaning "$nb" "$t")" "$nb"; fi
   done
   if [[ ${#NET_JSON[@]} -gt 0 ]]; then
-    ax_measured network_path
+    if [[ "$answered" -gt 0 ]]; then ax_measured network_path; fi
     local joined="" d disp=""
     for d in "${NET_JSON[@]}"; do joined+="${joined:+,}$d"; done
     for d in "${NET_DISP[@]}"; do disp+="${disp:+; }$d"; done
@@ -1054,7 +1137,7 @@ measure_network() {
 # Assemble metrics and meanings
 # ---------------------------------------------------------------------------
 derive_axes() {
-  local m cv p50 p99 scal single_med
+  local m cv p50 p99 scal single_med dk_branch dk_meaning sc_branch sr_branch
   single_med=$(printf '%s\n' "${SINGLE_RUNS[@]+"${SINGLE_RUNS[@]}"}" | sed '/^$/d' | median)
 
   # Axis 1
@@ -1068,7 +1151,7 @@ derive_axes() {
     ax_metric cpu_clock sustained_first_events_per_sec "$SUST_FIRST" events/s
     ax_metric cpu_clock sustained_last_events_per_sec "$SUST_LAST" events/s
     ax_metric cpu_clock sustained_ratio "$SUST_RATIO"
-    ax_note cpu_clock sustained_ratio "$(sustained_meaning "$SUST_RATIO")"
+    ax_note cpu_clock sustained_ratio "$(sustained_meaning "$(sustained_branch "$SUST_RATIO")")" "$(sustained_branch "$SUST_RATIO")"
   fi
   ax_note cpu_clock cpufreq_scaling_driver "cpufreq values are what this machine exposes; a guest usually exposes none because the host manages the clock."
 
@@ -1093,7 +1176,9 @@ derive_axes() {
     ax_metric generation read_4k_qd1_p99_us "$p99" us
     ax_note generation read_4k_qd1_p50_us "Median of ${#READ_P50_RUNS[@]} run(s) of 4K random reads, queue depth 1, direct I/O (the same profile as node_bench fio_4k_randread_qd1)."
   fi
-  ax_note generation disk_kind "Kind of device behind the test directory; 'not resolvable' means the filesystem is not a plain block device (for example a container overlay)."
+  dk_branch=$(disk_kind_branch "${DISK_KIND:-not resolvable}")
+  dk_meaning=$(disk_kind_meaning "$dk_branch")
+  ax_note generation disk_kind "$dk_meaning" "$dk_branch"
 
   # Axis 3
   if [[ -n "$STEAL_AVG" ]]; then
@@ -1125,7 +1210,8 @@ derive_axes() {
     scal=$(awk -v f="$SUST_FIRST" -v v="$VCPUS" -v s="$single_med" 'BEGIN{ if (v * s > 0) printf "%.2f", f / (v * s) }')
     if [[ -n "$scal" ]]; then
       ax_metric dilution thread_scaling "$scal"
-      ax_note dilution thread_scaling "$(scaling_meaning "$scal")"
+      sc_branch=$(scaling_branch "$scal" "$THREADS_PER_CORE")
+      ax_note dilution thread_scaling "$(scaling_meaning "$sc_branch" "$THREADS_PER_CORE")" "$sc_branch"
     fi
   fi
   if [[ ${#READ_P99_RUNS[@]} -gt 0 ]]; then
@@ -1150,10 +1236,12 @@ derive_axes() {
     ax_metric storage_role read_4k_qd1_p50_us "$p50" us
   fi
   ax_metric storage_role disk_kind "${DISK_KIND:-not resolvable}"
+  ax_note storage_role disk_kind "$dk_meaning" "$dk_branch"
   if [[ -n "$DISK_WC" ]]; then ax_metric storage_role disk_write_cache "$DISK_WC"; fi
   if [[ ${#READ_P50_RUNS[@]} -gt 0 || -n "$FSYNC_P50" ]]; then
-    ax_metric storage_role hint "$(storage_role_hint "${p50:-}" "$FSYNC_P50")"
-    ax_note storage_role hint "A hint from latency alone, not a statement about how the provider builds its storage."
+    sr_branch=$(storage_role_branch "${p50:-}" "$FSYNC_P50")
+    ax_metric storage_role hint "$(storage_role_meaning "$sr_branch")"
+    ax_note storage_role hint "A hint from latency alone, not a statement about how the provider builds its storage." "$sr_branch"
   fi
 }
 
@@ -1178,13 +1266,14 @@ finalize_axes() {
 # Output
 # ---------------------------------------------------------------------------
 write_report() {
-  local f="$RESULT_DIR/report.txt" a k line metric meaning
+  local f="$RESULT_DIR/report.txt" a k line metric meaning _
   {
     echo "vps_check ${VPS_CHECK_VERSION}  (schema ${VPS_CHECK_SCHEMA}, ${PROFILE} profile)"
     echo "Host: ${HOSTNAME_S}   Kernel: ${KERNEL}   Arch: ${ARCH}"
     echo "Virtualization: ${VIRT}   vCPUs: ${VCPUS}   Threads per core: ${THREADS_PER_CORE}   Memory: ${MEM_TOTAL_MIB} MiB"
     echo "Started: ${STARTED_AT}   Finished: ${FINISHED_AT}   Elapsed: ${ELAPSED}s"
     if [[ ${#TARGETS[@]} -gt 0 ]]; then echo "Targets: ${TARGETS[*]}"; else echo "Targets: none"; fi
+    if [[ -n "$CONTAINER_NOTE" ]]; then echo "Note: ${CONTAINER_NOTE}"; fi
     echo
     echo "Each value below is what this machine could see and measure. A line starting"
     echo "with '->' says what the value means. There is no score, rank or verdict."
@@ -1197,7 +1286,7 @@ write_report() {
         done <<<"${AX_KEYS[$a]}"
       fi
       if [[ -n "${AX_NOTES[$a]}" ]]; then
-        while IFS=$'\t' read -r metric meaning; do
+        while IFS=$'\t' read -r metric meaning _; do
           echo "  -> ${metric}: ${meaning}"
         done <<<"${AX_NOTES[$a]}"
       fi
@@ -1219,7 +1308,7 @@ json_string_list() { # newline-separated text -> ["a","b"]
 }
 
 write_json() {
-  local f="$RESULT_DIR/result.json" a k first all_reasons="" line metric meaning
+  local f="$RESULT_DIR/result.json" a k first all_reasons="" line metric meaning branch
   for a in "${AXES[@]}"; do
     if [[ -n "${AX_REASONS[$a]}" ]]; then
       while IFS= read -r line; do all_reasons+="${all_reasons:+$'\n'}${a}: ${line}"; done <<<"${AX_REASONS[$a]}"
@@ -1259,10 +1348,14 @@ write_json() {
       printf '      "notes": ['
       if [[ -n "${AX_NOTES[$a]}" ]]; then
         local nfirst=1
-        while IFS=$'\t' read -r metric meaning; do
+        while IFS=$'\t' read -r metric meaning branch; do
           if [[ "$nfirst" -eq 0 ]]; then printf ','; fi
           nfirst=0
-          printf '\n        {"metric": %s, "meaning": %s}' "$(json_str "$metric")" "$(json_str "$meaning")"
+          if [[ -n "$branch" ]]; then
+            printf '\n        {"metric": %s, "meaning": %s, "branch": %s}' "$(json_str "$metric")" "$(json_str "$meaning")" "$(json_str "$branch")"
+          else
+            printf '\n        {"metric": %s, "meaning": %s}' "$(json_str "$metric")" "$(json_str "$meaning")"
+          fi
         done <<<"${AX_NOTES[$a]}"
         printf '\n      '
       fi
