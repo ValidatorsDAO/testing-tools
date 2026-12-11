@@ -19,6 +19,8 @@ All tools live under `tools/<tool_name>/`.
 
 If you just want to run a performance check on a Linux node, start with `node_bench`.
 
+For a few-minute check of five things that make same-spec servers differ, run `vps_check` (see `tools/vps_check/README.md` for the one-line command).
+
 ### node_bench
 
 `node_bench` is a reproducible benchmark that measures CPU, memory (optional), and disk performance at the node level.
@@ -60,6 +62,10 @@ Contents:
 - configuration, protobuf definitions, and benchmark logic as maintained upstream
 
 This repository currently publishes `node_bench` directly to R2. `geyserbench-rs` is included here first as source so it can be reviewed, referenced, and wired into a dedicated publish flow later.
+
+### vps_check
+
+A one-command, few-minute check of five things that make same-spec servers differ: CPU boost, generation, dilution, network path and storage role. It prints what it measured and what each value means, with no score or rank. See `tools/vps_check/README.md`.
 
 ### node_bench
 

@@ -1,0 +1,207 @@
+# vps_check
+
+## Overview
+
+`vps_check` is a one-command check for a rented Linux server. Run it on the machine and it measures five things that make two servers with the same spec behave differently, then prints one report you can read in a minute. It takes about 3 to 4 minutes by default.
+
+It works the same on VPS, cloud VMs and bare metal. It is bash only, needs no root by default, and prints every command it runs.
+
+It gives **no score, rank or pass/fail**. Each value comes with one line saying what the value means. The point is to compare two machines measured the same way, not to grade one.
+
+## Run it
+
+One line, on the server you are testing. Pass the server you will actually connect to with `--target` so the network path is measured:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ValidatorsDAO/testing-tools/main/tools/vps_check/vps_check.sh | bash -s -- --target <server you will connect to>
+```
+
+Or clone first:
+
+```bash
+git clone https://github.com/ValidatorsDAO/testing-tools.git
+bash testing-tools/tools/vps_check/vps_check.sh --target <server you will connect to>
+```
+
+`--target` can be repeated. Without it the network axis is reported as `not_requested` and everything else still runs.
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--target HOST` | Server you will connect to; the path to it is measured with `mtr`. Repeatable. |
+| `--dir DIR` | Directory for the disk test files (default `/var/tmp`). Needs about 1.3 GiB free. |
+| `--long` | Longer measurements: sustained run 300 s, fio 30 s per run, fdatasync 60 s, mtr 100 probes. |
+| `--no-install` | Do not install missing tools; skip the parts that need them. |
+| `--results-dir DIR` | Where result directories are created (default `$RESULTS_DIR`, else `$HOME/results`). |
+| `-h`, `--help` | Show usage. |
+
+The tools it needs are `sysbench`, `fio`, `jq` and (with `--target`) `mtr`. If one is missing, the script installs it only when it is root or `sudo -n` works, and before installing it prints why root is needed and the exact command. With `--no-install`, or when neither root nor passwordless sudo is available, the parts that need the missing tool are reported as `skipped` with the reason and the rest still run.
+
+At the start it prints a plan: each measurement with its expected seconds and the total.
+
+## The five axes
+
+### 1. `cpu_clock` - CPU boost and clock
+
+- Reads the CPU model, vendor, whether a hypervisor flag is present, and the virtualization type.
+- Reads the MHz the guest sees (`cpu MHz` in `/proc/cpuinfo`) once before load and once in the middle of the sustained run.
+- Reads the cpufreq files if the machine exposes them: `scaling_driver`, `scaling_governor`, `cpuinfo_max_freq`, `scaling_max_freq`, `cpufreq/boost`, `amd_pstate/status`. Missing ones are reported as `not exposed`.
+- Runs `sysbench cpu --threads=1 --cpu-max-prime=20000` several times and reports the median events per second. This is the same profile as `node_bench` with `threads=1`, so the numbers can be compared.
+- Runs `sysbench cpu` on all vCPUs for the sustained period with a report every few seconds. `sustained_ratio` is the mean of the last two intervals divided by the mean of the first two.
+
+What the values mean: if idle and load MHz are equal, the guest probably sees a fixed nominal value and the 1-thread events per second is the number to compare. A `sustained_ratio` near 1.00 means speed was held for the whole run; a clearly lower value means it fell while the load continued (a boost ending, heat or a cap are typical causes).
+
+### 2. `generation` - new CPU, RAM, disk?
+
+- Instruction sets present and absent. x86: `avx2 avx512f avx512_vnni avx_vnni vaes vpclmulqdq sha_ni amx_tile`. aarch64: `asimd sve sve2 sha3 i8mm bf16`. Also the L3 cache size and threads per core from `lscpu`.
+- Memory write bandwidth with `sysbench memory` (sequential, large block), three runs with one thread and three with all threads, median in MiB/s. The block is 256 MiB, lowered to fit in half of free memory per thread; a small block would fit in cache and would not measure RAM. For STREAM-class numbers use `node_bench`.
+- Disk kind behind `--dir`: the parent disk name (`nvme`, `virtio-blk`, `scsi-or-sata`, ...), `rotational`, `model` and `write_cache` from sysfs. If the filesystem is not a plain block device (a container overlay, for example) it says `not resolvable`.
+- 4K random read at queue depth 1 with `fio` (direct I/O, libaio), three runs, median p50 and p99 latency in microseconds. This is the same profile as `node_bench` `fio_4k_randread_qd1`, run shorter.
+- The network driver of the default-route interface (for example `virtio_net`).
+
+### 3. `dilution` - is the box shared?
+
+- **Steal**: during the sustained run, `/proc/stat` is sampled once a second. Per interval, steal percent is the change in steal divided by the change in `user+nice+system+idle+iowait+irq+softirq+steal` (guest columns are already inside `user`). The report gives the mean and the maximum.
+- **Run-to-run variation**: the coefficient of variation (CV%, sample standard deviation over mean) of the 1-thread repeats, the sustained intervals, and the memory bandwidth repeats.
+- **Thread scaling**: the first sustained intervals' events per second divided by `vCPUs x` the 1-thread median. Near 1.00 each vCPU behaved like a whole core; around 0.5 to 0.7 is typical of vCPUs that are SMT siblings or of a host-side cap.
+- **Disk steadiness**: the min, max and max/min of the p99 read latency across the QD1 runs.
+- Network jitter and loss are not measured again; see axis 4.
+
+A steal of 0 can also mean the hypervisor does not report steal, so 0 does not prove nobody else was running.
+
+### 4. `network_path` - where is it relative to your server?
+
+For each `--target`, `mtr -r -w -n -c 20 HOST` (100 probes with `--long`). The report gives, for the last hop: loss, average, best, worst and standard deviation in milliseconds, and the hop count. There is no default target: only you know which server you will connect to.
+
+### 5. `storage_role` - protected or performance storage?
+
+- Runs `fio` 4K writes with `--fdatasync=1` (a write followed by a flush, for 15 s; 60 s with `--long`) and reports the p50 and p99 latency of the sync.
+- Combines it with the QD1 read p50 and the disk kind into a one-line **hint**, never a verdict:
+  - read p50 at or above 400 us: the range often seen on network-attached disks (replicated storage, each access crosses a network);
+  - read p50 at or below 200 us and fdatasync p50 at or below 300 us: local-disk fast reads and quick durable writes (performance-oriented; backups and replication are yours to arrange);
+  - read p50 at or below 200 us and fdatasync p50 above 300 us: local-disk reads, but durable writes are slow;
+  - otherwise: in between; compare with another machine.
+
+## Rules of thumb
+
+These are the only thresholds in the script (one block of constants at the top of `vps_check.sh`). They choose which meaning line is printed; they do not produce a grade.
+
+| Constant | Value | Used for |
+|---|---|---|
+| `RT_MHZ_FIXED_PCT` | 1 | idle vs load MHz within this percent: "looks fixed" |
+| `RT_SUSTAINED_RISE_MIN` | 1.05 | `sustained_ratio` at or above: "speed rose" |
+| `RT_SUSTAINED_HELD_MIN` | 0.95 | `sustained_ratio` at or above (and below the rise value): "speed was held" |
+| `RT_SUSTAINED_DROP_MAX` | 0.85 | `sustained_ratio` at or below: "speed fell" |
+| `RT_STEAL_LOW_PCT` | 1 | steal average at or above: "some steal" |
+| `RT_STEAL_HIGH_PCT` | 5 | steal average at or above: "notable steal" |
+| `RT_CV_STABLE_MAX_PCT` | 3 | CV% at or below: "repeats agreed closely" |
+| `RT_CV_VARIABLE_MIN_PCT` | 8 | CV% at or above: "repeats varied noticeably" |
+| `RT_SCALING_FULL_MIN` | 0.90 | thread scaling at or above: "whole cores" |
+| `RT_SCALING_HALF_MAX` | 0.70 | thread scaling at or below: "SMT siblings or a cap" |
+| `RT_READ_NETWORK_MIN_US` | 400 | read p50 at or above: network-like |
+| `RT_READ_LOCAL_MAX_US` | 200 | read p50 at or below: local-disk-like |
+| `RT_FSYNC_FAST_MAX_US` | 300 | fdatasync p50 at or below: quick durable write |
+
+## What a guest can and cannot see
+
+`vps_check` reports what the machine it runs on can see.
+
+- The `cpu MHz` a guest reads is often a fixed nominal value, not the real clock. That is why the 1-thread events per second is the number to compare, not the MHz.
+- Many hypervisors do not report steal time. A steal of 0 is a fact about the report, not proof that nobody else was running.
+- A cpufreq directory is usually absent in a guest; the host manages the clock. It is reported as `not exposed`, not as a problem.
+- Disk kind comes from the guest's device name and sysfs. A virtual disk can be backed by local or network storage; the `storage_role` hint is based on latency only.
+- One run is a snapshot. Repeat at another time of day, and run the same command on each machine you compare.
+
+## Output
+
+Results go to `${RESULTS_DIR:-$HOME/results}/vps_check_<host>_<UTC time>/`:
+
+| File | Content |
+|---|---|
+| `report.txt` | the one-page report: each axis with values and a meaning line; skipped parts with the reason |
+| `result.json` | the same data for machines |
+| `commands.log` | every command that was run (they are also printed as `$ ...`) |
+| `raw/` | sysbench and mtr output, fio JSON, `/proc/stat` and MHz recordings |
+
+Example of the report (invented values; `<host>` is a placeholder):
+
+```text
+vps_check 0.1.0  (schema vps_check/v1, default profile)
+Host: <host>   Kernel: 6.8.0-00-generic   Arch: x86_64
+Virtualization: kvm   vCPUs: 4   Threads per core: 2   Memory: 7937 MiB
+Started: 2026-01-01T00:00:00Z   Finished: 2026-01-01T00:03:40Z   Elapsed: 220s
+Targets: 203.0.113.10
+
+[1. CPU boost and clock]  (cpu_clock)  status: measured
+  single_thread_events_per_sec_median:   1012.40 events/s
+  sustained_ratio:                       0.98
+  -> sustained_ratio: Speed was held for the whole run.
+...
+[4. Network path to your server]  (network_path)  status: measured
+  targets:  203.0.113.10: hops=9 loss=0.0% avg=12.3ms best=11.9ms worst=14.0ms stdev=0.6ms (20 probes)
+```
+
+### `result.json` contract
+
+`schema` is `vps_check/v1`. Fields:
+
+```text
+schema, tool_version, started_at, finished_at, elapsed_sec, profile ("default" | "long"),
+machine { hostname, kernel, arch, virt, vcpus, threads_per_core, mem_total_mib },
+reasons [ "<axis>: <text>", ... ],
+axes { cpu_clock, generation, dilution, network_path, storage_role }  each =
+  { status: "measured" | "partial" | "skipped" | "not_requested",
+    reasons [ ... ], metrics { ... }, notes [ { metric, meaning } ] },
+exit_code
+```
+
+`measured`: everything requested was measured. `partial`: some part of the axis was skipped but something was measured. `skipped`: nothing in the axis could be measured (see `reasons`). `not_requested`: only for `network_path` when no `--target` was given.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | everything requested was measured |
+| 3 | some part was skipped (missing tool, failed measurement, no space); the others ran |
+| 1 | cannot continue (not Linux, results directory cannot be created) |
+| 2 | bad arguments |
+
+Not passing `--target` does not change the exit code.
+
+## Advanced: shorten or lengthen the run
+
+These environment variables override the profile. They exist so the tests can run in seconds; the defaults are what you should use to compare machines.
+
+| Variable | Default (`--long`) | Meaning |
+|---|---|---|
+| `VPS_CHECK_CPU_SINGLE_SEC` | 5 | seconds per 1-thread sysbench run |
+| `VPS_CHECK_CPU_REPEATS` | 5 | number of 1-thread runs |
+| `VPS_CHECK_SUSTAINED_SEC` | 60 (300) | all-vCPU sustained run |
+| `VPS_CHECK_MEM_SEC` | 5 | seconds per memory run |
+| `VPS_CHECK_MEM_REPEATS` | 3 | memory runs for each of 1 thread and all threads |
+| `VPS_CHECK_FIO_SEC` | 10 (30) | seconds per QD1 read run (plus a 2 s ramp) |
+| `VPS_CHECK_FIO_REPEATS` | 3 | number of QD1 read runs |
+| `VPS_CHECK_FSYNC_SEC` | 15 (60) | fdatasync run |
+| `VPS_CHECK_MTR_COUNT` | 20 (100) | mtr probes per target |
+| `VPS_CHECK_DISK_SIZE_MB` | 1024 | size of the QD1 read test file |
+
+Values must be positive integers. The sustained run needs at least 4 report intervals to compute `sustained_ratio`.
+
+## Relation to node_bench
+
+`node_bench` is the long, fixed benchmark (thread sweep, STREAM, seven fio profiles over 32 GB). `vps_check` is the short check of five differences and reuses the same CPU and QD1 read profiles so the numbers line up. For a thread sweep, STREAM-class memory numbers or the full disk matrix, use `tools/node_bench/`.
+
+## Tests
+
+The tests use bats and shellcheck inside an Ubuntu 24.04 container, so nothing needs to be installed on your machine except docker:
+
+```bash
+bash tools/vps_check/tests/run-in-docker.sh
+```
+
+It runs shellcheck on the script and test helpers and then four bats tests: a short run produces `report.txt` and `result.json` with all five axes; without `--target` the network axis is `not_requested`; missing tools skip only their parts with exit 3; and recorded `/proc/stat` and sysbench output (in `tests/fixtures/`) give hand-computed steal, CV and `sustained_ratio`. The parsing functions can be sourced with `VPS_CHECK_SOURCE_ONLY=1`.
+
+## License
+
+Apache License 2.0

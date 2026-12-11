@@ -1,5 +1,7 @@
 # node_bench
 
+> For a short check of five things that make same-spec servers differ (CPU boost, generation, dilution, network path, storage role), see `tools/vps_check/`.
+
 ## Overview
 
 node_bench is a reproducible benchmark for Linux nodes (VPS / Bare Metal / Cloud). It exercises CPU with sysbench, memory with STREAM (required by default; the script auto-installs or builds it from source, and you can use `--allow-missing-stream` to skip), and disk with fio using direct I/O, fixed profiles, and JSON output. It prints commands to the console, logs everything, and fails fast with clear reasons (permissions, missing directory, insufficient disk space). The maintained script is hosted at [https://storage-for-testing.erpc.global/tools/node_bench.sh](https://storage-for-testing.erpc.global/tools/node_bench.sh).
