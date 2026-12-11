@@ -40,6 +40,8 @@ fi
 export LC_ALL=C
 
 VPS_CHECK_VERSION="0.1.0"
+READ_FILE_NAME="vps_check_fio.dat"      # fixed names inside the mktemp -d work directory
+FSYNC_FILE_NAME="vps_check_fsync.dat"
 VPS_CHECK_SCHEMA="vps_check/v1"
 
 # -----------------------------------------------------------------------------
@@ -391,7 +393,9 @@ Options:
   --target HOST       Server you will connect to; path measured with mtr.
                       Repeat for several servers. Without it the network axis
                       is reported as not_requested.
-  --dir DIR           Directory for the disk test files (default: /var/tmp)
+  --dir DIR           Directory for the disk test files (default: /var/tmp).
+                      Letters, digits and / . _ + - only, not starting with -.
+                      Needs the test files plus 1 GiB or 10% of the file system free.
   --long              Longer measurements (sustained 300s, fio 30s, mtr 100)
   --no-install        Do not install missing tools; skip the parts that need them
   --results-dir DIR   Where result directories are created
@@ -424,7 +428,7 @@ init_state() {
     AX_MEASURED[$a]=0
   done
   TARGETS=()
-  TMP_FILES=()
+  WORK_DIR=""
   SINGLE_RUNS=()
   MEM1_RUNS=()
   MEMN_RUNS=()
@@ -494,7 +498,12 @@ run_to() {
   local out="$1" err="$2" rc=0
   shift 2
   show_cmd "$* > ${out#"$RESULT_DIR"/}"
-  "$@" </dev/null >"$out" 2>"$err" &
+  # HUP is ignored in the child (and so by what it starts), so after a hang-up
+  # only cleanup's TERM reaches it: fio then stops its own job processes.
+  (
+    trap '' HUP
+    exec "$@"
+  ) </dev/null >"$out" 2>"$err" &
   CHILD_PID=$!
   wait "$CHILD_PID" || rc=$?
   CHILD_PID=""
@@ -549,6 +558,10 @@ parse_args() {
         ;;
       --dir)
         [[ $# -ge 2 ]] || { usage >&2; die 2 "--dir needs a directory"; }
+        # fio reads ':' as a file separator and ';' / '#' as a comment start in
+        # --directory, so only a plain set of path characters is allowed.
+        [[ "$2" =~ ^[A-Za-z0-9/._+-]+$ && "$2" != -* ]] ||
+          die 2 "invalid --dir value: $2 (allowed: letters, digits and / . _ + -, not starting with -; fio reads : ; # in a path as separators or comments)"
         TEST_DIR="$2"
         shift 2
         ;;
@@ -663,7 +676,15 @@ cleanup() {
     wait "$CHILD_PID" 2>/dev/null || true
     CHILD_PID=""
   fi
-  if [[ ${#TMP_FILES[@]} -gt 0 ]]; then rm -f "${TMP_FILES[@]}"; fi
+  remove_work_dir
+}
+# remove_work_dir: only the directory this run made with mktemp, and only its
+# two fixed file names, then rmdir (never rm -r).
+remove_work_dir() {
+  if [[ -n "${WORK_DIR:-}" && "${WORK_DIR##*/}" == vps_check.?????? && -d "$WORK_DIR" ]]; then
+    rm -f "$WORK_DIR/$READ_FILE_NAME" "$WORK_DIR/$FSYNC_FILE_NAME"
+    rmdir "$WORK_DIR" 2>/dev/null || true
+  fi
 }
 on_signal() { # NAME RC
   echo >&2
@@ -854,9 +875,16 @@ nic_driver() {
   if [[ -n "$drv" && -e "$drv" ]]; then printf '%s (%s)' "${drv##*/}" "$ifc"; else printf 'not exposed (%s)' "$ifc"; fi
 }
 
+# disk_margin_mb FS_MIB: free space that must remain after the test files are
+# written: 1 GiB or 10% of the file system, whichever is larger.
+disk_margin_mb() {
+  local tenth=$(($1 / 10))
+  if [[ "$tenth" -gt 1024 ]]; then printf '%s' "$tenth"; else printf '1024'; fi
+}
+
 # prepare_dir: create the test directory and work out which disk it is on.
 prepare_dir() {
-  local src dev dir="$TEST_DIR" avail_kb need_mb
+  local src dev dir="$TEST_DIR" size_kb avail_kb need_mb margin_mb df_line
   if [[ ! -d "$dir" ]]; then
     show_cmd mkdir -p "$dir"
     mkdir -p "$dir" 2>/dev/null || true
@@ -865,10 +893,23 @@ prepare_dir() {
     DIR_WHY="test directory ${dir} does not exist or is not writable (choose one with --dir)"
     return 0
   fi
-  avail_kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
-  need_mb=$((DISK_SIZE_MB + FSYNC_SIZE_MB + 64))
-  if is_number "$avail_kb" && [[ $((avail_kb / 1024)) -lt "$need_mb" ]]; then
-    DIR_WHY="not enough free space in ${dir}: need ${need_mb} MiB, have $((avail_kb / 1024)) MiB (choose another --dir)"
+  df_line=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 {print $2, $4}' || true)
+  size_kb="" avail_kb=""
+  read -r size_kb avail_kb <<<"$df_line" || true
+  if ! [[ "$size_kb" =~ ^[0-9]{1,15}$ && "$avail_kb" =~ ^[0-9]{1,15}$ ]]; then
+    DIR_WHY="could not read free space for ${dir} (choose another --dir)"
+    return 0
+  fi
+  margin_mb=$(disk_margin_mb "$((10#$size_kb / 1024))")
+  need_mb=$((DISK_SIZE_MB + FSYNC_SIZE_MB + margin_mb))
+  if [[ $((10#$avail_kb / 1024)) -lt "$need_mb" ]]; then
+    DIR_WHY="not enough free space in ${dir}: need ${need_mb} MiB (test files plus ${margin_mb} MiB left free), have $((10#$avail_kb / 1024)) MiB (choose another --dir)"
+    return 0
+  fi
+  show_cmd mktemp -d "$dir/vps_check.XXXXXX"
+  if ! WORK_DIR=$(mktemp -d "$dir/vps_check.XXXXXX" 2>/dev/null); then
+    WORK_DIR=""
+    DIR_WHY="could not create a private work directory in ${dir} (choose another --dir)"
     return 0
   fi
   DIR_OK=1
@@ -1011,7 +1052,7 @@ fio_run() {
 
 measure_disk_read() {
   local i f p v rc
-  local file="$TEST_DIR/vps_check_fio.dat"
+  local file="$WORK_DIR/$READ_FILE_NAME"
   if ! have fio; then
     ax_reason generation "4K QD1 read latency not measured: $(why_tool fio)"
     ax_reason dilution "disk jitter not measured: $(why_tool fio)"
@@ -1022,10 +1063,9 @@ measure_disk_read() {
     ax_reason dilution "disk jitter not measured: ${DIR_WHY}"
     return 0
   fi
-  TMP_FILES+=("$file")
   for ((i = 1; i <= FIO_REPEATS; i++)); do
     rc=0
-    fio_run read_4k_qd1 "fio_read_4k_qd1_${i}" --filename="$file" --rw=randread --bs=4k --iodepth=1 --direct=1 \
+    fio_run read_4k_qd1 "fio_read_4k_qd1_${i}" --directory="$WORK_DIR" --filename="$READ_FILE_NAME" --rw=randread --bs=4k --iodepth=1 --direct=1 \
       --ioengine=libaio --time_based --ramp_time="$FIO_RAMP_SEC" --runtime="$FIO_SEC" --size="${DISK_SIZE_MB}M" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
       ax_reason generation "4K QD1 read run ${i} failed: $(err_tail "$RAW_DIR/fio_read_4k_qd1_${i}.err" "$RAW_DIR/fio_read_4k_qd1_${i}.json")"
@@ -1054,7 +1094,7 @@ measure_disk_read() {
 }
 
 measure_fsync() {
-  local file="$TEST_DIR/vps_check_fsync.dat" rc=0 v
+  local file="$WORK_DIR/$FSYNC_FILE_NAME" rc=0 v
   if ! have fio; then
     ax_reason storage_role "durable-write latency not measured: $(why_tool fio)"
     return 0
@@ -1063,8 +1103,7 @@ measure_fsync() {
     ax_reason storage_role "durable-write latency not measured: ${DIR_WHY}"
     return 0
   fi
-  TMP_FILES+=("$file")
-  fio_run fdatasync_4k fio_fdatasync_4k --filename="$file" --rw=write --bs=4k --ioengine=sync --fdatasync=1 \
+  fio_run fdatasync_4k fio_fdatasync_4k --directory="$WORK_DIR" --filename="$FSYNC_FILE_NAME" --rw=write --bs=4k --ioengine=sync --fdatasync=1 \
     --size="${FSYNC_SIZE_MB}M" --time_based --runtime="$FSYNC_SEC" || rc=$?
   rm -f "$file"
   if [[ "$rc" -ne 0 ]]; then
@@ -1378,6 +1417,7 @@ main() {
   trap cleanup EXIT
   trap 'on_signal INT 130' INT
   trap 'on_signal TERM 143' TERM
+  trap 'on_signal HUP 129' HUP
   print_plan
   ensure_tools
   observe_machine

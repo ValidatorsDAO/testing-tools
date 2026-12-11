@@ -211,3 +211,105 @@ AXES_JSON='["cpu_clock","dilution","generation","network_path","storage_role"]'
   jq -e '.axes.dilution.notes | any(.metric == "container" and .branch == "in_container")' "$dir/result.json"
   grep -q "Running inside a container" "$dir/report.txt"
 }
+
+@test "--dir with a character fio reads as a separator or comment is refused with exit 2 and touches nothing" {
+  printf 'IMPORTANT-DATA\n' >"$WORK/victim"
+  before="$(sha256sum "$WORK/victim")"
+  for d in "$WORK/victim:$WORK/d" "$WORK/x;y" "$WORK/p#q" "$WORK/a b" "$WORK/n"$'\n'"z" "-x" ""; do
+    run bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$d"
+    assert_status 2
+  done
+  [ "$(sha256sum "$WORK/victim")" = "$before" ]
+  [ ! -e "$WORK/x" ]
+  [ ! -e "$WORK/p" ]
+  [ ! -e "$WORK/d" ]
+  # refused before anything ran
+  [ ! -e "$OUT" ]
+}
+
+@test "the disk test files live in a private vps_check.XXXXXX directory under --dir and are gone afterwards" {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/fio" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in --directory=*) stat -c '%a' "${a#--directory=}" >>"$FIO_DIR_MODES" ;; esac
+done
+exec /usr/bin/fio "$@"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/fio"
+  export FIO_DIR_MODES="$BATS_TEST_TMPDIR/modes"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 0
+
+  dir="$(result_dir "$OUT")"
+  # fio was given the private directory and a relative file name
+  grep -Eq -- "--directory=${WORK}/vps_check\.[A-Za-z0-9]{6} " "$dir/commands.log"
+  grep -q -- "--filename=vps_check_fio.dat" "$dir/commands.log"
+  grep -q -- "--filename=vps_check_fsync.dat" "$dir/commands.log"
+  # it was mode 0700 while fio ran (once per fio run)
+  [ -s "$FIO_DIR_MODES" ]
+  [ "$(sort -u "$FIO_DIR_MODES")" = "700" ]
+  # nothing is left under --dir
+  [ -z "$(ls -A "$WORK")" ]
+}
+
+@test "free space must cover the test files plus 1 GiB or 10% of the file system, and the margin is exact" {
+  # shellcheck disable=SC1090
+  VPS_CHECK_SOURCE_ONLY=1 source "$VPS_CHECK"
+  [ "$(disk_margin_mb 2048)" = "1024" ]
+  [ "$(disk_margin_mb 10240)" = "1024" ]
+  [ "$(disk_margin_mb 20480)" = "2048" ]
+  [ "$(disk_margin_mb 102400)" = "10240" ]
+
+  # 2 GiB file system: need 64+64 MiB of files + 1024 MiB = 1152 MiB; 1100 MiB is not enough
+  make_stub_df "$BATS_TEST_TMPDIR/dfbin"
+  run env PATH="$BATS_TEST_TMPDIR/dfbin:$PATH" STUB_DF_SIZE_KB=2097152 STUB_DF_AVAIL_KB=1126400 \
+    bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 3
+  dir="$(result_dir "$OUT")"
+  jq -e '.axes.storage_role.status == "skipped"
+    and (.axes.storage_role.reasons | join(" ") | contains("need 1152 MiB (test files plus 1024 MiB left free), have 1100 MiB"))' "$dir/result.json"
+  [ -z "$(ls -A "$WORK")" ]
+}
+
+@test "when df gives no number for free space the disk part is skipped with a reason, not measured" {
+  make_stub_df "$BATS_TEST_TMPDIR/dfbin"
+  run env PATH="$BATS_TEST_TMPDIR/dfbin:$PATH" STUB_DF_SIZE_KB=2097152 STUB_DF_AVAIL_KB=NaN \
+    bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK"
+  assert_status 3
+  dir="$(result_dir "$OUT")"
+  jq -e '.axes.storage_role.status == "skipped"
+    and (.axes.storage_role.reasons | join(" ") | contains("could not read free space"))
+    and (.axes.generation.reasons | join(" ") | contains("could not read free space"))
+    and .exit_code == 3' "$dir/result.json"
+  [ -z "$(ls -A "$WORK")" ]
+}
+
+@test "a HUP to the run's process group has stopped fio and removed the test files by the time it exits 129" {
+  export VPS_CHECK_FIO_SEC=30
+  set -m
+  bash "$VPS_CHECK" --no-install --results-dir "$OUT" --dir "$WORK" >"$BATS_TEST_TMPDIR/hup.out" 2>&1 &
+  pid=$!
+  set +m
+  # wait (up to 2 min) until fio is writing its test file
+  ready=0
+  for ((n = 0; n < 600; n++)); do
+    if compgen -G "$WORK/vps_check.*/vps_check_fio.dat" >/dev/null && [ -n "$(fio_pids)" ]; then
+      ready=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [ "$ready" -ne 1 ]; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    cat "$BATS_TEST_TMPDIR/hup.out"
+    return 1
+  fi
+  kill -HUP -- "-$pid"
+  rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 129 ]
+  # the moment the script has exited, fio is gone and nothing is left under --dir
+  [ -z "$(fio_pids)" ]
+  [ -z "$(ls -A "$WORK")" ]
+}

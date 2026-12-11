@@ -62,3 +62,26 @@ make_path_without() {
     done
   done
 }
+
+# make_stub_df DIR: DIR/df prints one file system line from STUB_DF_SIZE_KB and
+# STUB_DF_AVAIL_KB (df -P / -Pk shape), so a test sets size and free space.
+make_stub_df() {
+  mkdir -p "$1"
+  cat >"$1/df" <<'STUB'
+#!/usr/bin/env bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'stubfs %s 0 %s 0%% /\n' "${STUB_DF_SIZE_KB:-}" "${STUB_DF_AVAIL_KB:-}"
+STUB
+  chmod +x "$1/df"
+}
+
+# fio_pids: the PIDs of running fio processes (read from /proc, no procps needed).
+fio_pids() {
+  local c
+  for c in /proc/[0-9]*/comm; do
+    if [ "$(cat "$c" 2>/dev/null)" = "fio" ]; then
+      c="${c#/proc/}"
+      printf '%s\n' "${c%/comm}"
+    fi
+  done
+}

@@ -10,6 +10,8 @@ It gives **no score, rank or pass/fail**. Each value comes with one line saying 
 
 ## Run it
 
+Do not run it on a server that is serving production traffic: it keeps every vCPU busy for about 60 s (300 s with `--long`), uses up to about half of the free memory, and writes about 1.3 GiB to disk.
+
 One line, on the server you are testing. Pass the server you will actually connect to with `--target` so the network path is measured:
 
 ```bash
@@ -30,7 +32,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `--target HOST` | Server you will connect to; the path to it is measured with `mtr`. Repeatable. |
-| `--dir DIR` | Directory for the disk test files (default `/var/tmp`). Needs about 1.3 GiB free. |
+| `--dir DIR` | Directory for the disk test files (default `/var/tmp`). Only letters, digits and `/ . _ + -` are accepted, and the value must not start with `-` (exit 2 otherwise): fio reads `:` `;` `#` in a path as separators or comments. The files go in a private `vps_check.XXXXXX` directory made inside it and removed at the end. Needs the test files (about 1.3 GiB) plus 1 GiB or 10% of the file system, whichever is larger, free; otherwise the disk part is skipped with the numbers in the reason. |
 | `--long` | Longer measurements: sustained run 300 s, fio 30 s per run, fdatasync 60 s, mtr 100 probes. |
 | `--no-install` | Do not install missing tools; skip the parts that need them. |
 | `--results-dir DIR` | Where result directories are created (default `$RESULTS_DIR`, else `$HOME/results`). |
@@ -130,6 +132,8 @@ Results go to `${RESULTS_DIR:-$HOME/results}/vps_check_<host>_<UTC time>/`:
 | `commands.log` | every command that was run (they are also printed as `$ ...`) |
 | `raw/` | sysbench and mtr output, fio JSON, `/proc/stat` and MHz recordings |
 
+`result.json`, `report.txt`, `commands.log` and `raw/` contain the host name, interface name, the `--target` addresses and the IPs of hops on the way. Hide them before you publish the files.
+
 Example of the report (invented values; `<host>` is a placeholder):
 
 ```text
@@ -208,7 +212,7 @@ The tests use bats and shellcheck inside an Ubuntu 24.04 container, so nothing n
 bash tools/vps_check/tests/run-in-docker.sh
 ```
 
-It runs shellcheck on the script and test helpers and then ten bats tests: a short run produces `report.txt` and `result.json` with all five axes; without `--target` the network axis is `not_requested`; missing tools skip only their parts with exit 3; recorded `/proc/stat` and sysbench output (in `tests/fixtures/`) give hand-computed steal, CV and `sustained_ratio`; and six tests of the meaning lines. Each meaning line is chosen by a function that returns a stable key from the inputs (for example `scaling_branch 0.78 2` returns `smt_siblings`); the tests hold the key, and the sentence can be reworded. A stub `mtr` that prints a recorded report for an address that never answers checks the network case without a network. The parsing functions can be sourced with `VPS_CHECK_SOURCE_ONLY=1`.
+It runs shellcheck on the script and test helpers and then fifteen bats tests: a short run produces `report.txt` and `result.json` with all five axes; without `--target` the network axis is `not_requested`; missing tools skip only their parts with exit 3; recorded `/proc/stat` and sysbench output (in `tests/fixtures/`) give hand-computed steal, CV and `sustained_ratio`; six tests of the meaning lines; and five tests of what the script does to the disk and on a hang-up: a `--dir` with `:`, `;`, `#`, a space, a newline or a leading `-` is refused with exit 2 and an existing file named in it is unchanged, the fio files live in a mode 0700 `vps_check.XXXXXX` directory that is gone afterwards, the free-space need (files plus 1 GiB or 10%) is exact, a `df` that gives no number skips the disk part, and a HUP to the run's process group leaves no fio and no test file and exits 129. Each meaning line is chosen by a function that returns a stable key from the inputs (for example `scaling_branch 0.78 2` returns `smt_siblings`); the tests hold the key, and the sentence can be reworded. A stub `mtr` that prints a recorded report for an address that never answers checks the network case without a network. The parsing functions can be sourced with `VPS_CHECK_SOURCE_ONLY=1`.
 
 ## License
 
